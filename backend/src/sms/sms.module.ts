@@ -1,13 +1,19 @@
 import { Module } from '@nestjs/common';
 import { SmsService } from './sms.service';
+import { SmsController } from './sms.controller';
+import { TenantModule } from '../tenant/tenant.module';
+import { WorkshopModule } from '../workshop/workshop.module';
 
 /**
- * Africa's Talking SMS API integration.
+ * Africa's Talking SMS integration.
  *
- * Exported so any module that needs to send an SMS (UssdModule,
- * AirtimeModule) can inject `SmsService` directly.
+ * Imports `TenantModule` and `WorkshopModule` so `SmsController` can
+ * look up artisans with recent material requests when forwarding inbound
+ * supplier replies.
  */
 @Module({
+  imports: [TenantModule, WorkshopModule],
+  controllers: [SmsController],
   providers: [SmsService],
   exports: [SmsService],
 })
