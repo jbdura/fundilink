@@ -9,6 +9,7 @@ import { WorkshopModule } from './workshop/workshop.module';
 import { UssdModule } from './ussd/ussd.module';
 import { SmsModule } from './sms/sms.module';
 import { AirtimeModule } from './airtime/airtime.module';
+import { PrismaModule } from './prisma/prisma.module';
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { AirtimeModule } from './airtime/airtime.module';
     UssdModule,
     SmsModule,
     AirtimeModule,
+    PrismaModule,
   ],
   controllers: [AppController],
   providers: [AppService],
