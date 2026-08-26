@@ -2,22 +2,31 @@ import {
   Controller,
   Post,
   Body,
-  HttpCode,
-  Header,
+  Res,
   Logger,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { UssdService } from './ussd.service';
 import { UssdRequestDto } from './dto/ussd-request.dto';
 
 /**
  * Receives USSD callback POST requests from Africa's Talking.
  *
- * AT sends the body as `application/x-www-form-urlencoded`.
- * NestJS parses this automatically because `app.useBodyParser('urlencoded')`
- * is enabled in `main.ts`.
+ * ## Why @Res() instead of @Header() + return string
  *
- * The response MUST be plain text — either `CON <text>` or `END <text>`.
- * Returning JSON or HTML breaks the USSD session on the handset.
+ * When the handler throws (or NestJS's built-in exception filter fires),
+ * the framework tries to write a JSON error body. Combined with the
+ * `Content-Type: text/plain` header already on the response, Express
+ * emits "Content-Type doesn't match Reply body". Using `@Res()` gives
+ * us direct control: we set the content type, status, and body in one
+ * call — and the try/catch ensures we always send a valid AT response
+ * (`END ...`) even on unexpected errors, so the USSD session closes
+ * cleanly instead of hanging on the handset.
+ *
+ * ## Why no @HttpCode()
+ *
+ * `@HttpCode()` is ignored when `@Res()` is used without
+ * `passthrough: true`. Status 200 is set explicitly via `res.status()`.
  */
 @Controller('ussd')
 export class UssdController {
@@ -26,12 +35,23 @@ export class UssdController {
   constructor(private readonly ussdService: UssdService) {}
 
   @Post()
-  @HttpCode(200)
-  @Header('Content-Type', 'text/plain')
-  handle(@Body() dto: UssdRequestDto): string {
+  handle(@Body() dto: UssdRequestDto, @Res() res: Response): void {
     this.logger.log(
       `USSD callback — session=${dto.sessionId} phone=${dto.phoneNumber}`,
     );
-    return this.ussdService.handle(dto);
+
+    let body: string;
+
+    try {
+      body = this.ussdService.handle(dto);
+    } catch (err) {
+      this.logger.error(
+        `Unhandled USSD error: ${(err as Error).message}`,
+        (err as Error).stack,
+      );
+      body = 'END An error occurred. Dial *384*99# to retry.';
+    }
+
+    res.type('text/plain').status(200).send(body);
   }
 }
