@@ -1,0 +1,101 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ── Enums ─────────────────────────────────────────────────────────────────────
+
+enum TenantStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+}
+
+enum TenantPlan {
+  TRIAL
+  BASIC
+}
+
+enum OrderStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETE
+}
+
+enum AirtimeTrigger {
+  STREAK_5
+  STREAK_25
+  ORDERS_10
+  ORDERS_50
+}
+
+// ── Models ────────────────────────────────────────────────────────────────────
+
+model Tenant {
+  id                 String       @id @default(uuid())
+  phoneNumber        String       @unique
+  workshopName       String
+  location           String
+  pin                String
+  status             TenantStatus @default(ACTIVE)
+  plan               TenantPlan   @default(TRIAL)
+  createdAt          DateTime     @default(now())
+  lastActiveAt       DateTime     @default(now())
+  dailyStreak        Int          @default(0)
+  totalSmsSent       Int          @default(0)
+  totalOrdersManaged Int          @default(0)
+
+  orders           Order[]
+  productionLogs   ProductionLog[]
+  materialRequests MaterialRequest[]
+  airtimeRewards   AirtimeReward[]
+}
+
+model Order {
+  id            String      @id @default(uuid())
+  tenantId      String
+  tenant        Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerPhone String
+  item          String
+  price         Int
+  status        OrderStatus @default(PENDING)
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+}
+
+model ProductionLog {
+  id       String   @id @default(uuid())
+  tenantId String
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  item     String
+  quantity Int
+  loggedAt DateTime @default(now())
+}
+
+model MaterialRequest {
+  id          String   @id @default(uuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  material    String
+  quantity    String
+  requestedAt DateTime @default(now())
+}
+
+model AirtimeReward {
+  id          String         @id @default(uuid())
+  tenantId    String
+  tenant      Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  phoneNumber String
+  amountKes   Int
+  trigger     AirtimeTrigger
+  issuedAt    DateTime       @default(now())
+}
