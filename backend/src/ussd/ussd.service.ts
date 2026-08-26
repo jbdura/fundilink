@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { atConfig } from '../common/config/at.config';
 import { TenantService } from '../tenant/tenant.service';
 import { WorkshopService } from '../workshop/workshop.service';
 import { SmsService } from '../sms/sms.service';
@@ -56,7 +57,10 @@ export class UssdService {
   // ── Entry point ──────────────────────────────────────────────────────────
 
   handle(dto: UssdRequestDto): string {
-    const parts = dto.text.split('*').filter((p) => p !== '');
+    // Guard: AT sends text="" on the first request; defensive against
+    // malformed or missing body fields that produce undefined.
+    const text = dto.text ?? '';
+    const parts = text.split('*').filter((p) => p !== '');
     const phone = dto.phoneNumber;
 
     this.logger.log(
@@ -123,7 +127,7 @@ export class UssdService {
       }
 
       default:
-        return this.end('Invalid session. Dial *384*99# to start over.');
+        return this.end(`Invalid session. Dial ${atConfig.ussdCode} to start over.`);
     }
   }
 
@@ -146,7 +150,7 @@ export class UssdService {
       tenant = this.tenants.authenticate(phone, pin);
     } catch (err) {
       const msg = (err as Error).message ?? 'Authentication failed.';
-      return this.end(`${msg}\nDial *384*99# to retry.`);
+      return this.end(`${msg}\nDial ${atConfig.ussdCode} to retry.`);
     }
 
     // Evaluate airtime milestones after every authenticated session.
@@ -211,7 +215,6 @@ export class UssdService {
     }
 
     this.workshop.logProduction({ tenantId: tenant.id, item, quantity: qty });
-    this.tenants.incrementOrdersManaged(tenant.id, 0); // keep metrics fresh
     void this.airtime.evaluateMilestones(tenant);
 
     return this.end(

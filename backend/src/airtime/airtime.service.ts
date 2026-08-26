@@ -1,18 +1,32 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { atConfig } from '../common/config/at.config';
 import { ITenant } from '../common/interfaces';
 import { SmsService } from '../sms/sms.service';
 
 /**
  * Africa's Talking Airtime API integration.
  *
- * Airtime is FundiLink's gamification engine. Rewards are issued
+ * Airtime is FundiLink's gamification engine. Rewards are dispatched
  * automatically when a tenant crosses a production milestone, keeping
  * artisans motivated to log data consistently.
  *
- * AT API reference: https://developers.africastalking.com/docs/airtime/sending
+ * ## Sandbox vs Live
+ *
+ * In sandbox mode, AT simulates a successful airtime delivery without
+ * loading real airtime. Use the AT sandbox dashboard to verify payloads.
+ *
+ * ## Airtime recipient format (confirmed from AT docs)
+ *
+ * Body field `recipients` must be a JSON-encoded array where each entry is:
+ *   `{ "phoneNumber": "+254711XXXYYY", "amount": "KES 10" }`
+ *
+ * The `amount` string is `"<CurrencyCode> <Value>"` (e.g., `"KES 5"`).
+ * AT minimum in Kenya is KES 5; maximum per transaction is KES 10,000.
+ *
+ * AT Airtime API reference:
+ * https://developers.africastalking.com/docs/airtime/sending
  */
 
-/** Describes a single reward event — logged for auditability. */
 export interface AirtimeReward {
   tenantId: string;
   phoneNumber: string;
@@ -22,27 +36,49 @@ export interface AirtimeReward {
 }
 
 export enum AirtimeTrigger {
-  /** Artisan has logged data for 5 consecutive days. */
+  /** Artisan logged data for 5 consecutive days. */
   STREAK_5 = 'streak_5',
-  /** Artisan has logged data for 25 consecutive days. */
+  /** Artisan logged data for 25 consecutive days. */
   STREAK_25 = 'streak_25',
-  /** Artisan has managed 10 orders on the platform. */
+  /** Artisan managed 10 orders on the platform. */
   ORDERS_10 = 'orders_10',
-  /** Artisan has managed 50 orders on the platform. */
+  /** Artisan managed 50 orders on the platform. */
   ORDERS_50 = 'orders_50',
 }
+
+/** Milestone definitions: what triggers a reward and how much it is. */
+const MILESTONES: Array<{
+  trigger: AirtimeTrigger;
+  check: (t: ITenant) => boolean;
+  amountKes: number;
+}> = [
+  {
+    trigger: AirtimeTrigger.STREAK_5,
+    check: (t) => t.dailyStreak >= 5,
+    amountKes: 5,
+  },
+  {
+    trigger: AirtimeTrigger.STREAK_25,
+    check: (t) => t.dailyStreak >= 25,
+    amountKes: 20,
+  },
+  {
+    trigger: AirtimeTrigger.ORDERS_10,
+    check: (t) => t.totalOrdersManaged >= 10,
+    amountKes: 10,
+  },
+  {
+    trigger: AirtimeTrigger.ORDERS_50,
+    check: (t) => t.totalOrdersManaged >= 50,
+    amountKes: 30,
+  },
+];
 
 @Injectable()
 export class AirtimeService {
   private readonly logger = new Logger(AirtimeService.name);
 
-  private readonly apiKey = process.env.AT_API_KEY ?? '';
-  private readonly username = process.env.AT_USERNAME ?? 'sandbox';
-  private readonly currency = process.env.AT_CURRENCY ?? 'KES';
-  private readonly apiUrl =
-    'https://api.africastalking.com/version1/airtime/send';
-
-  /** In-memory audit log. Replace with DB writes in production. */
+  /** In-memory audit log. Replace with DB writes before production. */
   private readonly rewardLog: AirtimeReward[] = [];
 
   constructor(private readonly sms: SmsService) {}
@@ -50,39 +86,16 @@ export class AirtimeService {
   // ── Milestone evaluation ─────────────────────────────────────────────────
 
   /**
-   * Evaluates a tenant against all reward thresholds.
-   * Call this after every USSD login or action that updates metrics.
+   * Checks a tenant against all reward milestones and issues airtime for
+   * any newly crossed threshold. Each milestone fires only once per tenant
+   * — the audit log prevents double-rewarding.
    *
-   * Each milestone fires only once — we check the audit log to avoid
-   * double-rewarding the same threshold.
+   * Called after every authenticated USSD action that mutates tenant metrics.
    */
   async evaluateMilestones(tenant: ITenant): Promise<void> {
-    const checks: Array<{ trigger: AirtimeTrigger; condition: boolean; amount: number }> = [
-      {
-        trigger: AirtimeTrigger.STREAK_5,
-        condition: tenant.dailyStreak >= 5,
-        amount: 5,
-      },
-      {
-        trigger: AirtimeTrigger.STREAK_25,
-        condition: tenant.dailyStreak >= 25,
-        amount: 20,
-      },
-      {
-        trigger: AirtimeTrigger.ORDERS_10,
-        condition: tenant.totalOrdersManaged >= 10,
-        amount: 10,
-      },
-      {
-        trigger: AirtimeTrigger.ORDERS_50,
-        condition: tenant.totalOrdersManaged >= 50,
-        amount: 30,
-      },
-    ];
-
-    for (const check of checks) {
-      if (check.condition && !this.hasBeenRewarded(tenant.id, check.trigger)) {
-        await this.issueReward(tenant, check.amount, check.trigger);
+    for (const m of MILESTONES) {
+      if (m.check(tenant) && !this.hasBeenRewarded(tenant.id, m.trigger)) {
+        await this.issueReward(tenant, m.amountKes, m.trigger);
       }
     }
   }
@@ -90,37 +103,42 @@ export class AirtimeService {
   // ── Core reward dispatch ─────────────────────────────────────────────────
 
   /**
-   * Sends airtime to a single recipient via the AT Airtime API.
+   * Issues an airtime reward via the AT API and notifies the artisan via SMS.
    *
-   * On success, logs the reward and sends an SMS notification so the
-   * artisan knows they earned something — reinforcing the behaviour.
+   * Returns `true` when AT accepts the request. On failure the error is
+   * logged and `false` is returned — rewards are best-effort and should
+   * not block the main USSD flow.
    */
   async issueReward(
     tenant: ITenant,
     amountKes: number,
     trigger: AirtimeTrigger,
   ): Promise<boolean> {
+    this.logger.log(
+      `[${atConfig.isSandbox ? 'SANDBOX' : 'LIVE'}] ` +
+        `Airtime reward: KES ${amountKes} → ${tenant.phoneNumber} [${trigger}]`,
+    );
+
     const ok = await this.sendAirtime(tenant.phoneNumber, amountKes);
 
     if (ok) {
-      const reward: AirtimeReward = {
+      this.rewardLog.push({
         tenantId: tenant.id,
         phoneNumber: tenant.phoneNumber,
         amountKes,
         trigger,
         issuedAt: new Date(),
-      };
-      this.rewardLog.push(reward);
+      });
 
-      const triggerLabel = this.triggerLabel(trigger);
-      this.logger.log(
-        `Airtime reward issued: KES ${amountKes} to ${tenant.phoneNumber} [${trigger}]`,
-      );
-
+      // Notify the artisan so they know they earned something.
       await this.sms.send(
         tenant.phoneNumber,
-        `FundiLink Reward! You earned KES ${amountKes} airtime for ${triggerLabel}. ` +
-          `Keep up the great work! - FundiLink`,
+        `FundiLink Reward! You earned KES ${amountKes} airtime for ` +
+          `${this.triggerLabel(trigger)}. Keep it up! - FundiLink`,
+      );
+    } else {
+      this.logger.warn(
+        `Airtime reward FAILED for ${tenant.phoneNumber} [${trigger}] — will not retry.`,
       );
     }
 
@@ -141,22 +159,37 @@ export class AirtimeService {
 
   // ── AT API call ───────────────────────────────────────────────────────────
 
-  private async sendAirtime(phoneNumber: string, amountKes: number): Promise<boolean> {
+  /**
+   * POSTs to the AT Airtime endpoint.
+   *
+   * Body params:
+   *   username   — AT application username
+   *   recipients — JSON array: [{ phoneNumber, amount: "KES X" }]
+   *
+   * Header: `apiKey` (not `Authorization`).
+   */
+  private async sendAirtime(
+    phoneNumber: string,
+    amountKes: number,
+  ): Promise<boolean> {
     const recipients = JSON.stringify([
-      { phoneNumber, amount: `${this.currency} ${amountKes}` },
+      {
+        phoneNumber,
+        amount: `${atConfig.currency} ${amountKes}`,
+      },
     ]);
 
     const body = new URLSearchParams({
-      username: this.username,
+      username: atConfig.username,
       recipients,
     });
 
     try {
-      const res = await fetch(this.apiUrl, {
+      const res = await fetch(atConfig.airtimeUrl, {
         method: 'POST',
         headers: {
           Accept: 'application/json',
-          apiKey: this.apiKey,
+          apiKey: atConfig.apiKey,
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body,
@@ -164,9 +197,14 @@ export class AirtimeService {
 
       const json = await res.json();
       this.logger.debug(`AT Airtime response: ${JSON.stringify(json)}`);
+
+      if (!res.ok) {
+        this.logger.error(`AT Airtime non-2xx: ${res.status} ${JSON.stringify(json)}`);
+      }
+
       return res.ok;
     } catch (err) {
-      this.logger.error(`Airtime send failed: ${(err as Error).message}`);
+      this.logger.error(`Airtime API call failed: ${(err as Error).message}`);
       return false;
     }
   }
@@ -175,10 +213,10 @@ export class AirtimeService {
 
   private triggerLabel(trigger: AirtimeTrigger): string {
     const labels: Record<AirtimeTrigger, string> = {
-      [AirtimeTrigger.STREAK_5]: 'logging data for 5 days in a row',
+      [AirtimeTrigger.STREAK_5]: 'logging data for 5 days straight',
       [AirtimeTrigger.STREAK_25]: 'an incredible 25-day logging streak',
-      [AirtimeTrigger.ORDERS_10]: 'managing 10 orders on FundiLink',
-      [AirtimeTrigger.ORDERS_50]: 'managing 50 orders on FundiLink',
+      [AirtimeTrigger.ORDERS_10]: 'managing your 10th order on FundiLink',
+      [AirtimeTrigger.ORDERS_50]: 'managing your 50th order on FundiLink',
     };
     return labels[trigger] ?? trigger;
   }

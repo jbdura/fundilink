@@ -1,19 +1,30 @@
+/**
+ * Load `.env` before anything else — including NestJS module imports —
+ * so every `process.env.*` read in services picks up the file values.
+ * `dotenv.config()` is a no-op when variables are already set in the
+ * environment (e.g., in CI or production), so it is safe to call always.
+ */
+import * as dotenv from 'dotenv';
+dotenv.config();
+
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, {
     /**
-     * Disable NestJS's built-in body parsers so we can register them
-     * explicitly below. Without this flag, the default parsers and our
-     * manual ones coexist and can produce unpredictable parse results —
-     * which is why AT's urlencoded payload arrives as an empty object.
+     * Disable NestJS's built-in body parsers so we control the order.
+     * Without this flag the default parsers and our manual ones coexist
+     * and can produce unpredictable results for urlencoded payloads.
      */
     bodyParser: false,
   });
 
-  // Africa's Talking sends USSD and SMS callbacks as
-  // application/x-www-form-urlencoded. Register urlencoded FIRST.
+  /**
+   * Africa's Talking sends USSD and SMS callbacks as
+   * `application/x-www-form-urlencoded`. Register urlencoded FIRST so
+   * AT payloads are parsed before the JSON parser runs.
+   */
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const express = require('express') as typeof import('express');
   app.use(express.urlencoded({ extended: true }));
@@ -22,8 +33,12 @@ async function bootstrap() {
   const port = process.env.PORT ?? 3000;
   await app.listen(port);
 
-  console.log(`FundiLink backend listening on port ${port}`);
-  console.log(`USSD callback → POST http://localhost:${port}/ussd`);
+  const env = process.env.AT_ENVIRONMENT ?? 'sandbox';
+  console.log(`\nFundiLink backend listening on port ${port}`);
+  console.log(`AT environment : ${env}`);
+  console.log(`USSD code      : ${process.env.AT_USSD_CODE ?? '*888#'}`);
+  console.log(`Ngrok URL      : ${process.env.NGROK_URL ?? '(not set)'}`);
+  console.log(`USSD callback  : ${process.env.NGROK_URL ?? 'http://localhost:' + port}/ussd\n`);
 }
 
 void bootstrap();
