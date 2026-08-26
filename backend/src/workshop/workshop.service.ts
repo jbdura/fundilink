@@ -1,11 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Order, OrderStatus, ProductionLog, MaterialRequest } from 'src/generated/prisma/client';
 import { WorkshopRepository } from './workshop.repository';
-import {
-  IOrder,
-  IProductionLog,
-  IMaterialRequest,
-  OrderStatus,
-} from '../common/interfaces';
+import { normalizePhone } from '../common/utils/phone.util';
 
 @Injectable()
 export class WorkshopService {
@@ -13,147 +9,115 @@ export class WorkshopService {
 
   constructor(private readonly repo: WorkshopRepository) {}
 
-  // ── Orders ───────────────────────────────────────────────────────────────
+  // ── Orders ────────────────────────────────────────────────────────────────
 
-  createOrder(params: {
+  async createOrder(params: {
     tenantId: string;
     customerPhone: string;
     item: string;
     price: number;
-  }): IOrder {
-    const order: IOrder = {
-      id: crypto.randomUUID(),
+  }): Promise<Order> {
+    const order = await this.repo.saveOrder({
       tenantId: params.tenantId,
-      customerPhone: this.normalizePhone(params.customerPhone),
+      customerPhone: normalizePhone(params.customerPhone),
       item: params.item.trim(),
       price: params.price,
-      status: OrderStatus.PENDING,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-    this.repo.saveOrder(order);
+    });
     this.logger.log(
       `Order ${order.id} created for tenant ${params.tenantId} — ${params.item}`,
     );
     return order;
   }
 
-  /**
-   * Returns the most-recent orders for a tenant, newest first.
-   * `limit` defaults to 5 — enough for a USSD screen without overflow.
-   */
-  getRecentOrders(tenantId: string, limit = 5): IOrder[] {
-    return this.repo
-      .findOrdersByTenant(tenantId)
-      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-      .slice(0, limit);
+  /** Returns the `limit` most-recent orders for a tenant (newest first). */
+  async getRecentOrders(tenantId: string, limit = 5): Promise<Order[]> {
+    return this.repo.findOrdersByTenant(tenantId, limit);
   }
 
   /**
-   * Returns a specific order by its 1-based position in the recent list.
-   * This matches how the USSD screen shows "1. Gate  2. Table ..." and
-   * the user enters "1" or "2" to pick one.
+   * Returns the order at 1-based `position` in the recent list.
+   * This matches how the USSD screen numbers rows: "1. Gate  2. Table …"
    */
-  getOrderByPosition(tenantId: string, position: number): IOrder | undefined {
-    const recent = this.getRecentOrders(tenantId);
-    return recent[position - 1];
-  }
-
-  updateOrderStatus(
+  async getOrderByPosition(
     tenantId: string,
+    position: number,
+  ): Promise<Order | null> {
+    const recent = await this.getRecentOrders(tenantId);
+    return recent[position - 1] ?? null;
+  }
+
+  async updateOrderStatus(
     orderId: string,
     status: OrderStatus,
-  ): IOrder | undefined {
-    return this.repo.updateOrderStatus(tenantId, orderId, status);
+  ): Promise<Order> {
+    return this.repo.updateOrderStatus(orderId, status);
   }
 
-  countOrders(tenantId: string): number {
-    return this.repo.findOrdersByTenant(tenantId).length;
+  async countOrders(tenantId: string): Promise<number> {
+    return this.repo.countOrders(tenantId);
   }
 
-  /**
-   * Returns the deduplicated list of customer phone numbers derived from
-   * all orders for this tenant. Every customer who has ever placed an
-   * order is automatically added — no manual contact management needed.
-   */
-  getCustomerPhones(tenantId: string): string[] {
+  async getCustomerPhones(tenantId: string): Promise<string[]> {
     return this.repo.getUniqueCustomerPhones(tenantId);
   }
 
-  /** Convenience accessor used by the USSD promo preview screen. */
-  getCustomerCount(tenantId: string): number {
-    return this.getCustomerPhones(tenantId).length;
+  async getCustomerCount(tenantId: string): Promise<number> {
+    const phones = await this.getCustomerPhones(tenantId);
+    return phones.length;
   }
 
-  // ── Production logs ──────────────────────────────────────────────────────
+  // ── Production logs ───────────────────────────────────────────────────────
 
-  logProduction(params: {
+  async logProduction(params: {
     tenantId: string;
     item: string;
     quantity: number;
-  }): IProductionLog {
-    const log: IProductionLog = {
-      id: crypto.randomUUID(),
+  }): Promise<ProductionLog> {
+    const log = await this.repo.saveProductionLog({
       tenantId: params.tenantId,
       item: params.item.trim(),
       quantity: params.quantity,
-      loggedAt: new Date(),
-    };
-    this.repo.saveProductionLog(log);
+    });
     this.logger.log(
       `Production logged for tenant ${params.tenantId}: ${params.quantity}x ${params.item}`,
     );
     return log;
   }
 
-  getTodayProductionSummary(tenantId: string): string {
-    const today = new Date();
-    const todayLogs = this.repo
-      .findLogsByTenant(tenantId)
-      .filter((l) => this.isToday(l.loggedAt, today));
+  async getTodayProductionSummary(tenantId: string): Promise<string> {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    const logs = await this.repo.findLogsByTenant(tenantId, start);
 
-    if (todayLogs.length === 0) return 'Nothing logged today.';
-
-    return todayLogs
-      .map((l) => `${l.quantity}x ${l.item}`)
-      .join(', ');
+    if (logs.length === 0) return 'Nothing logged today.';
+    return logs.map((l) => `${l.quantity}x ${l.item}`).join(', ');
   }
 
-  // ── Material requests ────────────────────────────────────────────────────
+  // ── Material requests ─────────────────────────────────────────────────────
 
-  requestMaterial(params: {
+  async requestMaterial(params: {
     tenantId: string;
     material: string;
     quantity: string;
-  }): IMaterialRequest {
-    const req: IMaterialRequest = {
-      id: crypto.randomUUID(),
+  }): Promise<MaterialRequest> {
+    const req = await this.repo.saveMaterialRequest({
       tenantId: params.tenantId,
       material: params.material.trim(),
       quantity: params.quantity.trim(),
-      requestedAt: new Date(),
-    };
-    this.repo.saveMaterialRequest(req);
+    });
     this.logger.log(
       `Material request for tenant ${params.tenantId}: ${params.quantity} of ${params.material}`,
     );
     return req;
   }
 
-  // ── Helpers ──────────────────────────────────────────────────────────────
-
-  private normalizePhone(raw: string): string {
-    const digits = raw.replace(/\D/g, '');
-    if (digits.startsWith('254')) return `+${digits}`;
-    if (digits.startsWith('0')) return `+254${digits.slice(1)}`;
-    return `+${digits}`;
-  }
-
-  private isToday(date: Date, now: Date): boolean {
-    return (
-      date.getFullYear() === now.getFullYear() &&
-      date.getMonth() === now.getMonth() &&
-      date.getDate() === now.getDate()
-    );
+  /**
+   * Returns the tenant IDs that have made a material request within the
+   * last `hours` hours. Used by the SMS inbound handler to forward supplier
+   * replies to the right artisans.
+   */
+  async getTenantsWithRecentMaterialRequests(hours = 48): Promise<string[]> {
+    const since = new Date(Date.now() - hours * 60 * 60 * 1000);
+    return this.repo.findTenantIdsWithRecentRequests(since);
   }
 }

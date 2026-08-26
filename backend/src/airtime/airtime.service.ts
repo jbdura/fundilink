@@ -1,116 +1,54 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { atConfig } from '../common/config/at.config';
-import { ITenant } from '../common/interfaces';
+import { PrismaService } from '../prisma/prisma.service';
 import { SmsService } from '../sms/sms.service';
+import { AirtimeTrigger, Tenant } from 'src/generated/prisma/client';
 
 /**
- * Africa's Talking Airtime API integration.
+ * Africa's Talking Airtime API + gamification engine.
  *
- * Airtime is FundiLink's gamification engine. Rewards are dispatched
- * automatically when a tenant crosses a production milestone, keeping
- * artisans motivated to log data consistently.
- *
- * ## Sandbox vs Live
- *
- * In sandbox mode, AT simulates a successful airtime delivery without
- * loading real airtime. Use the AT sandbox dashboard to verify payloads.
- *
- * ## Airtime recipient format (confirmed from AT docs)
- *
- * Body field `recipients` must be a JSON-encoded array where each entry is:
- *   `{ "phoneNumber": "+254711XXXYYY", "amount": "KES 10" }`
- *
- * The `amount` string is `"<CurrencyCode> <Value>"` (e.g., `"KES 5"`).
- * AT minimum in Kenya is KES 5; maximum per transaction is KES 10,000.
- *
- * AT Airtime API reference:
- * https://developers.africastalking.com/docs/airtime/sending
+ * Reward history is now persisted in the `AirtimeReward` table via Prisma,
+ * replacing the previous in-memory array. This means rewards survive server
+ * restarts and each milestone fires exactly once per tenant per lifetime.
  */
 
-export interface AirtimeReward {
-  tenantId: string;
-  phoneNumber: string;
-  amountKes: number;
-  trigger: AirtimeTrigger;
-  issuedAt: Date;
-}
-
-export enum AirtimeTrigger {
-  /** Artisan logged data for 5 consecutive days. */
-  STREAK_5 = 'streak_5',
-  /** Artisan logged data for 25 consecutive days. */
-  STREAK_25 = 'streak_25',
-  /** Artisan managed 10 orders on the platform. */
-  ORDERS_10 = 'orders_10',
-  /** Artisan managed 50 orders on the platform. */
-  ORDERS_50 = 'orders_50',
-}
-
-/** Milestone definitions: what triggers a reward and how much it is. */
 const MILESTONES: Array<{
   trigger: AirtimeTrigger;
-  check: (t: ITenant) => boolean;
+  check: (t: Tenant) => boolean;
   amountKes: number;
 }> = [
-  {
-    trigger: AirtimeTrigger.STREAK_5,
-    check: (t) => t.dailyStreak >= 5,
-    amountKes: 5,
-  },
-  {
-    trigger: AirtimeTrigger.STREAK_25,
-    check: (t) => t.dailyStreak >= 25,
-    amountKes: 20,
-  },
-  {
-    trigger: AirtimeTrigger.ORDERS_10,
-    check: (t) => t.totalOrdersManaged >= 10,
-    amountKes: 10,
-  },
-  {
-    trigger: AirtimeTrigger.ORDERS_50,
-    check: (t) => t.totalOrdersManaged >= 50,
-    amountKes: 30,
-  },
+  { trigger: AirtimeTrigger.STREAK_5,  check: (t) => t.dailyStreak        >= 5,  amountKes: 5  },
+  { trigger: AirtimeTrigger.STREAK_25, check: (t) => t.dailyStreak        >= 25, amountKes: 20 },
+  { trigger: AirtimeTrigger.ORDERS_10, check: (t) => t.totalOrdersManaged >= 10, amountKes: 10 },
+  { trigger: AirtimeTrigger.ORDERS_50, check: (t) => t.totalOrdersManaged >= 50, amountKes: 30 },
 ];
 
 @Injectable()
 export class AirtimeService {
   private readonly logger = new Logger(AirtimeService.name);
 
-  /** In-memory audit log. Replace with DB writes before production. */
-  private readonly rewardLog: AirtimeReward[] = [];
+  constructor(
+    private readonly sms: SmsService,
+    private readonly prisma: PrismaService,
+  ) {}
 
-  constructor(private readonly sms: SmsService) {}
+  // ── Milestone evaluation ──────────────────────────────────────────────────
 
-  // ── Milestone evaluation ─────────────────────────────────────────────────
-
-  /**
-   * Checks a tenant against all reward milestones and issues airtime for
-   * any newly crossed threshold. Each milestone fires only once per tenant
-   * — the audit log prevents double-rewarding.
-   *
-   * Called after every authenticated USSD action that mutates tenant metrics.
-   */
-  async evaluateMilestones(tenant: ITenant): Promise<void> {
+  async evaluateMilestones(tenant: Tenant): Promise<void> {
     for (const m of MILESTONES) {
-      if (m.check(tenant) && !this.hasBeenRewarded(tenant.id, m.trigger)) {
+      if (
+        m.check(tenant) &&
+        !(await this.hasBeenRewarded(tenant.id, m.trigger))
+      ) {
         await this.issueReward(tenant, m.amountKes, m.trigger);
       }
     }
   }
 
-  // ── Core reward dispatch ─────────────────────────────────────────────────
+  // ── Core reward dispatch ──────────────────────────────────────────────────
 
-  /**
-   * Issues an airtime reward via the AT API and notifies the artisan via SMS.
-   *
-   * Returns `true` when AT accepts the request. On failure the error is
-   * logged and `false` is returned — rewards are best-effort and should
-   * not block the main USSD flow.
-   */
   async issueReward(
-    tenant: ITenant,
+    tenant: Tenant,
     amountKes: number,
     trigger: AirtimeTrigger,
   ): Promise<boolean> {
@@ -122,15 +60,15 @@ export class AirtimeService {
     const ok = await this.sendAirtime(tenant.phoneNumber, amountKes);
 
     if (ok) {
-      this.rewardLog.push({
-        tenantId: tenant.id,
-        phoneNumber: tenant.phoneNumber,
-        amountKes,
-        trigger,
-        issuedAt: new Date(),
+      await this.prisma.airtimeReward.create({
+        data: {
+          tenantId: tenant.id,
+          phoneNumber: tenant.phoneNumber,
+          amountKes,
+          trigger,
+        },
       });
 
-      // Notify the artisan so they know they earned something.
       await this.sms.send(
         tenant.phoneNumber,
         `FundiLink Reward! You earned KES ${amountKes} airtime for ` +
@@ -145,38 +83,26 @@ export class AirtimeService {
     return ok;
   }
 
-  // ── Audit ────────────────────────────────────────────────────────────────
+  // ── Audit ─────────────────────────────────────────────────────────────────
 
-  getRewardHistory(tenantId: string): AirtimeReward[] {
-    return this.rewardLog.filter((r) => r.tenantId === tenantId);
-  }
-
-  private hasBeenRewarded(tenantId: string, trigger: AirtimeTrigger): boolean {
-    return this.rewardLog.some(
-      (r) => r.tenantId === tenantId && r.trigger === trigger,
-    );
+  private async hasBeenRewarded(
+    tenantId: string,
+    trigger: AirtimeTrigger,
+  ): Promise<boolean> {
+    const count = await this.prisma.airtimeReward.count({
+      where: { tenantId, trigger },
+    });
+    return count > 0;
   }
 
   // ── AT API call ───────────────────────────────────────────────────────────
 
-  /**
-   * POSTs to the AT Airtime endpoint.
-   *
-   * Body params:
-   *   username   — AT application username
-   *   recipients — JSON array: [{ phoneNumber, amount: "KES X" }]
-   *
-   * Header: `apiKey` (not `Authorization`).
-   */
   private async sendAirtime(
     phoneNumber: string,
     amountKes: number,
   ): Promise<boolean> {
     const recipients = JSON.stringify([
-      {
-        phoneNumber,
-        amount: `${atConfig.currency} ${amountKes}`,
-      },
+      { phoneNumber, amount: `${atConfig.currency} ${amountKes}` },
     ]);
 
     const body = new URLSearchParams({
@@ -195,10 +121,7 @@ export class AirtimeService {
         body,
       });
 
-      // Same defensive pattern as SmsService: read as text first so that
-      // plain-text AT error messages don't throw a SyntaxError.
       const raw = await res.text();
-
       let json: unknown = null;
       try {
         json = JSON.parse(raw);
@@ -211,9 +134,7 @@ export class AirtimeService {
       }
 
       if (!res.ok) {
-        this.logger.error(
-          `AT Airtime non-2xx (HTTP ${res.status}): ${JSON.stringify(json)}`,
-        );
+        this.logger.error(`AT Airtime non-2xx (HTTP ${res.status}): ${JSON.stringify(json)}`);
         return false;
       }
 
@@ -229,7 +150,7 @@ export class AirtimeService {
 
   private triggerLabel(trigger: AirtimeTrigger): string {
     const labels: Record<AirtimeTrigger, string> = {
-      [AirtimeTrigger.STREAK_5]: 'logging data for 5 days straight',
+      [AirtimeTrigger.STREAK_5]:  'logging data for 5 days straight',
       [AirtimeTrigger.STREAK_25]: 'an incredible 25-day logging streak',
       [AirtimeTrigger.ORDERS_10]: 'managing your 10th order on FundiLink',
       [AirtimeTrigger.ORDERS_50]: 'managing your 50th order on FundiLink',
