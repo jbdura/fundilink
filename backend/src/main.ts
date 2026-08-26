@@ -33,11 +33,19 @@ async function bootstrap() {
   const port = process.env.PORT ?? 3000;
   await app.listen(port);
 
-  const env = process.env.AT_ENVIRONMENT ?? 'sandbox';
+  const apiKey  = process.env.AT_API_KEY  ?? '';
+  const username = process.env.AT_USERNAME ?? '';
+  const env      = process.env.AT_ENVIRONMENT ?? 'sandbox';
+
+  const maskedKey = apiKey.length > 8
+    ? `${apiKey.slice(0, 4)}...${apiKey.slice(-4)} (${apiKey.length} chars)`
+    : apiKey.length === 0 ? '(NOT SET — check .env)' : '(too short to mask)';
+
   console.log(`\nFundiLink backend listening on port ${port}`);
   console.log(`AT environment : ${env}`);
-  console.log(`USSD code      : ${process.env.AT_USSD_CODE ?? '*888#'}`);
-  console.log(`Ngrok URL      : ${process.env.NGROK_URL ?? '(not set)'}`);
+  console.log(`AT username    : ${username || '(NOT SET — check .env)'}`);
+  console.log(`AT API key     : ${maskedKey}`);
+  console.log(`USSD code      : ${process.env.AT_USSD_CODE ?? '*384*91998#'}`);
   console.log(`USSD callback  : ${process.env.NGROK_URL ?? 'http://localhost:' + port}/ussd\n`);
 }
 

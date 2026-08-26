@@ -75,4 +75,21 @@ export class WorkshopRepository {
   findMaterialRequestsByTenant(tenantId: string): IMaterialRequest[] {
     return this.materialRequests.get(tenantId) ?? [];
   }
+
+  // ── Customer list ────────────────────────────────────────────────────────
+
+  /**
+   * Returns every unique, non-empty customer phone number stored across
+   * all orders for this tenant. Used by the promo SMS flow to build the
+   * recipient list without needing a separate contacts table.
+   *
+   * Deduplication is done with a `Set` so a customer who placed three
+   * orders only receives one promo message.
+   */
+  getUniqueCustomerPhones(tenantId: string): string[] {
+    const all = this.findOrdersByTenant(tenantId)
+      .map((o) => o.customerPhone)
+      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+    return [...new Set(all)];
+  }
 }

@@ -71,6 +71,20 @@ export class WorkshopService {
     return this.repo.findOrdersByTenant(tenantId).length;
   }
 
+  /**
+   * Returns the deduplicated list of customer phone numbers derived from
+   * all orders for this tenant. Every customer who has ever placed an
+   * order is automatically added — no manual contact management needed.
+   */
+  getCustomerPhones(tenantId: string): string[] {
+    return this.repo.getUniqueCustomerPhones(tenantId);
+  }
+
+  /** Convenience accessor used by the USSD promo preview screen. */
+  getCustomerCount(tenantId: string): number {
+    return this.getCustomerPhones(tenantId).length;
+  }
+
   // ── Production logs ──────────────────────────────────────────────────────
 
   logProduction(params: {

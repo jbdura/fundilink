@@ -395,14 +395,26 @@ export class UssdService {
   // ── 4. Promo SMS ──────────────────────────────────────────────────────────
 
   /**
-   * In a real deployment the tenant's customer phone list comes from a
-   * database of past order customers. Here we demonstrate the flow and
-   * send to a placeholder list — swap `customerPhones` with a real lookup.
+   * Sends a bulk promotional SMS to every unique customer phone collected
+   * from the tenant's order history.
+   *
+   * Step 0: shows the contact count before the artisan types anything, so
+   *         they know exactly who they're reaching.
+   * Step 1: validates the message, dispatches the send non-blocking so the
+   *         USSD session closes immediately and AT doesn't time out waiting
+   *         for the bulk HTTP round-trip to complete.
    */
   private handlePromoSms(tenant: Tenant, sub: string[]): string {
+    const customers = this.workshop.getCustomerPhones(tenant.id);
+
     if (sub.length === 0) {
+      if (customers.length === 0) {
+        return this.end(
+          'No customers yet.\nCreate orders first to build your list.',
+        );
+      }
       return this.con(
-        'Send Promo SMS\n\nType your message:\n(Sent to all past customers)',
+        `Send Promo SMS\n${customers.length} contact(s) on your list.\n\nType your message:`,
       );
     }
 
@@ -411,19 +423,16 @@ export class UssdService {
       return this.end('Message too short. Dial again.');
     }
 
-    // TODO: Replace with real customer phone list from the orders database.
-    const customerPhones: string[] = [];
-
-    void this.sms.sendPromo(customerPhones, message, tenant.workshopName).then(
-      (sent) => {
+    void this.sms
+      .sendPromo(customers, message, tenant.workshopName)
+      .then((sent) => {
         this.tenants.incrementSmsSent(tenant.id, sent);
         void this.airtime.evaluateMilestones(tenant);
-      },
-    );
+      });
 
     return this.end(
-      `Promo queued!\nMessage: "${message.slice(0, 30)}..."\n` +
-        `Sending to your customer list.`,
+      `Promo sent to ${customers.length} customer(s).\n` +
+        `Msg: "${message.slice(0, 30)}..."`,
     );
   }
 
