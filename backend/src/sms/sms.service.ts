@@ -75,18 +75,34 @@ export class SmsService {
         body,
       });
 
-      const json = (await res.json()) as {
-        SMSMessageData?: { Message: string; Recipients: unknown[] };
-      };
-      this.logger.debug(`AT SMS response: ${JSON.stringify(json)}`);
+      // Read the body as text first. AT returns plain-text error messages
+      // (e.g., "The supplied username is invalid") on auth failures, so
+      // calling res.json() directly throws a SyntaxError in those cases.
+      const raw = await res.text();
 
-      if (!res.ok) {
-        this.logger.error(`AT SMS non-2xx: ${res.status} ${JSON.stringify(json)}`);
+      let json: { SMSMessageData?: { Message: string; Recipients: unknown[] } } | null = null;
+      try {
+        json = JSON.parse(raw) as typeof json;
+      } catch {
+        // AT returned a non-JSON body — almost always an auth or quota error.
+        this.logger.error(
+          `AT SMS rejected (HTTP ${res.status}): ${raw.trim()}\n` +
+            `→ Check AT_API_KEY and AT_USERNAME in your .env file.`,
+        );
+        return false;
       }
 
-      return res.ok;
+      if (!res.ok) {
+        this.logger.error(
+          `AT SMS non-2xx (HTTP ${res.status}): ${JSON.stringify(json)}`,
+        );
+        return false;
+      }
+
+      this.logger.debug(`AT SMS response: ${JSON.stringify(json)}`);
+      return true;
     } catch (err) {
-      this.logger.error(`SMS send failed: ${(err as Error).message}`);
+      this.logger.error(`SMS fetch failed: ${(err as Error).message}`);
       return false;
     }
   }

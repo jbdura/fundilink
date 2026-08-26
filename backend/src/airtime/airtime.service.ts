@@ -195,16 +195,32 @@ export class AirtimeService {
         body,
       });
 
-      const json = await res.json();
-      this.logger.debug(`AT Airtime response: ${JSON.stringify(json)}`);
+      // Same defensive pattern as SmsService: read as text first so that
+      // plain-text AT error messages don't throw a SyntaxError.
+      const raw = await res.text();
 
-      if (!res.ok) {
-        this.logger.error(`AT Airtime non-2xx: ${res.status} ${JSON.stringify(json)}`);
+      let json: unknown = null;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        this.logger.error(
+          `AT Airtime rejected (HTTP ${res.status}): ${raw.trim()}\n` +
+            `→ Check AT_API_KEY and AT_USERNAME in your .env file.`,
+        );
+        return false;
       }
 
-      return res.ok;
+      if (!res.ok) {
+        this.logger.error(
+          `AT Airtime non-2xx (HTTP ${res.status}): ${JSON.stringify(json)}`,
+        );
+        return false;
+      }
+
+      this.logger.debug(`AT Airtime response: ${JSON.stringify(json)}`);
+      return true;
     } catch (err) {
-      this.logger.error(`Airtime API call failed: ${(err as Error).message}`);
+      this.logger.error(`Airtime fetch failed: ${(err as Error).message}`);
       return false;
     }
   }
