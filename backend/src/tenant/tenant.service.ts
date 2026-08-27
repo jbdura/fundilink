@@ -5,12 +5,9 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { Tenant } from './entities/tenant.entity';
+import { Tenant, TenantStatus } from 'src/generated/prisma/client';
 import { TenantRepository } from './tenant.repository';
-import {
-  ITenant,
-  TenantStatus,
-} from '../common/interfaces/tenant.interface';
+import { normalizePhone } from '../common/utils/phone.util';
 
 export interface RegisterTenantDto {
   phoneNumber: string;
@@ -22,10 +19,8 @@ export interface RegisterTenantDto {
 /**
  * Orchestrates all tenant lifecycle operations.
  *
- * Consumed by:
- * - `UssdService`   — onboarding, auth, main-menu dispatch.
- * - `SmsService`    — resolving the tenant for inbound SMS.
- * - `AirtimeService`— looking up a tenant to issue a reward.
+ * Every method is async because the underlying repository now performs
+ * I/O against PostgreSQL via Prisma. Callers must `await` all results.
  */
 @Injectable()
 export class TenantService {
@@ -33,26 +28,23 @@ export class TenantService {
 
   constructor(private readonly repo: TenantRepository) {}
 
-  // ── Registration ────────────────────────────────────────────────────────
+  // ── Registration ─────────────────────────────────────────────────────────
 
-  /**
-   * Provisions a new workshop.
-   *
-   * Called at the end of the USSD onboarding flow once the user
-   * confirms their PIN. Throws `ConflictException` if the phone
-   * number already has an account.
-   */
-  register(dto: RegisterTenantDto): Tenant {
-    const normalized = this.normalizePhone(dto.phoneNumber);
+  async register(dto: RegisterTenantDto): Promise<Tenant> {
+    const phone = normalizePhone(dto.phoneNumber);
 
-    if (this.repo.existsByPhone(normalized)) {
+    if (await this.repo.existsByPhone(phone)) {
       throw new ConflictException(
-        `A workshop is already registered for ${normalized}.`,
+        `A workshop is already registered for ${phone}.`,
       );
     }
 
-    const tenant = new Tenant({ ...dto, phoneNumber: normalized });
-    this.repo.save(tenant);
+    const tenant = await this.repo.save({
+      phoneNumber: phone,
+      workshopName: dto.workshopName.trim(),
+      location: dto.location.trim(),
+      pin: dto.pin,
+    });
 
     this.logger.log(
       `New tenant registered: ${tenant.workshopName} (${tenant.phoneNumber})`,
@@ -63,46 +55,39 @@ export class TenantService {
 
   // ── Lookup ───────────────────────────────────────────────────────────────
 
-  findByPhone(phoneNumber: string): Tenant | undefined {
-    return this.repo.findByPhone(this.normalizePhone(phoneNumber));
+  async findByPhone(phoneNumber: string): Promise<Tenant | null> {
+    return this.repo.findByPhone(normalizePhone(phoneNumber));
   }
 
-  findByPhoneOrFail(phoneNumber: string): Tenant {
-    const tenant = this.findByPhone(phoneNumber);
+  async findByPhoneOrFail(phoneNumber: string): Promise<Tenant> {
+    const tenant = await this.findByPhone(phoneNumber);
     if (!tenant) {
       throw new NotFoundException(
-        `No workshop found for ${phoneNumber}. Dial *384*99# to register.`,
+        `No workshop found for ${phoneNumber}. Dial to register.`,
       );
     }
     return tenant;
   }
 
-  findById(id: string): Tenant | undefined {
+  async findById(id: string): Promise<Tenant | null> {
     return this.repo.findById(id);
   }
 
-  findByIdOrFail(id: string): Tenant {
-    const tenant = this.repo.findById(id);
-    if (!tenant) {
-      throw new NotFoundException(`Tenant ${id} not found.`);
-    }
-    return tenant;
-  }
-
-  isRegistered(phoneNumber: string): boolean {
-    return this.repo.existsByPhone(this.normalizePhone(phoneNumber));
+  async isRegistered(phoneNumber: string): Promise<boolean> {
+    return this.repo.existsByPhone(normalizePhone(phoneNumber));
   }
 
   // ── Authentication ───────────────────────────────────────────────────────
 
   /**
-   * Validates a PIN for a given phone number.
+   * Validates the PIN for a given phone number and updates the streak.
+   * Returns the refreshed tenant record on success.
    *
-   * TODO: Replace plain comparison with `bcrypt.compare()` before
-   * production deployment.
+   * TODO: Replace plain-text PIN comparison with `argon2.verify()` before
+   * production — `argon2` is already in `package.json`.
    */
-  authenticate(phoneNumber: string, pin: string): Tenant {
-    const tenant = this.findByPhoneOrFail(phoneNumber);
+  async authenticate(phoneNumber: string, pin: string): Promise<Tenant> {
+    const tenant = await this.findByPhoneOrFail(phoneNumber);
 
     if (tenant.status === TenantStatus.SUSPENDED) {
       throw new UnauthorizedException(
@@ -114,75 +99,65 @@ export class TenantService {
       throw new UnauthorizedException('Incorrect PIN. Try again.');
     }
 
-    this.touchLastActive(tenant);
-    return tenant;
+    return this.touchLastActive(tenant);
   }
 
-  // ── Mutations ────────────────────────────────────────────────────────────
+  // ── Mutations ─────────────────────────────────────────────────────────────
 
-  touchLastActive(tenant: Tenant): Tenant {
-    const previous = tenant.lastActiveAt;
-    tenant.lastActiveAt = new Date();
+  async touchLastActive(tenant: Tenant): Promise<Tenant> {
+    const prev = tenant.lastActiveAt;
+    const now = new Date();
 
-    // Increment streak if the last activity was yesterday.
-    if (this.isYesterday(previous)) {
-      tenant.dailyStreak += 1;
+    let newStreak = tenant.dailyStreak;
+    if (this.isYesterday(prev)) {
+      newStreak += 1;
       this.logger.debug(
-        `Streak +1 for ${tenant.phoneNumber} → ${tenant.dailyStreak}`,
+        `Streak +1 for ${tenant.phoneNumber} → ${newStreak}`,
       );
-    } else if (!this.isToday(previous)) {
-      // Gap > 1 day — reset the streak.
-      tenant.dailyStreak = 1;
+    } else if (!this.isToday(prev)) {
+      newStreak = 1;
     }
 
-    return this.repo.update(tenant);
+    return this.repo.update(tenant.id, {
+      lastActiveAt: now,
+      dailyStreak: newStreak,
+    });
   }
 
-  incrementSmsSent(tenantId: string, count = 1): Tenant {
-    const tenant = this.findByIdOrFail(tenantId);
-    tenant.totalSmsSent += count;
-    return this.repo.update(tenant);
+  async incrementSmsSent(tenantId: string, count = 1): Promise<Tenant> {
+    return this.repo.update(tenantId, {
+      totalSmsSent: { increment: count },
+    });
   }
 
-  incrementOrdersManaged(tenantId: string, count = 1): Tenant {
-    const tenant = this.findByIdOrFail(tenantId);
-    tenant.totalOrdersManaged += count;
-    return this.repo.update(tenant);
+  async incrementOrdersManaged(tenantId: string, count = 1): Promise<Tenant> {
+    return this.repo.update(tenantId, {
+      totalOrdersManaged: { increment: count },
+    });
   }
 
-  suspend(tenantId: string): Tenant {
-    const tenant = this.findByIdOrFail(tenantId);
-    tenant.status = TenantStatus.SUSPENDED;
+  async suspend(tenantId: string): Promise<Tenant> {
     this.logger.warn(`Tenant ${tenantId} suspended.`);
-    return this.repo.update(tenant);
+    return this.repo.update(tenantId, { status: TenantStatus.SUSPENDED });
   }
 
-  reactivate(tenantId: string): Tenant {
-    const tenant = this.findByIdOrFail(tenantId);
-    tenant.status = TenantStatus.ACTIVE;
+  async reactivate(tenantId: string): Promise<Tenant> {
     this.logger.log(`Tenant ${tenantId} reactivated.`);
-    return this.repo.update(tenant);
+    return this.repo.update(tenantId, { status: TenantStatus.ACTIVE });
   }
 
   // ── Reporting ─────────────────────────────────────────────────────────────
 
-  summary(): { total: number; active: number; suspended: number } {
-    const all = this.repo.findAll();
-    return {
-      total: all.length,
-      active: all.filter((t) => t.status === TenantStatus.ACTIVE).length,
-      suspended: all.filter((t) => t.status === TenantStatus.SUSPENDED).length,
-    };
+  async summary(): Promise<{ total: number; active: number; suspended: number }> {
+    const [total, active, suspended] = await Promise.all([
+      this.repo.count(),
+      this.repo.countByStatus(TenantStatus.ACTIVE),
+      this.repo.countByStatus(TenantStatus.SUSPENDED),
+    ]);
+    return { total, active, suspended };
   }
 
-  // ── Helpers ──────────────────────────────────────────────────────────────
-
-  private normalizePhone(raw: string): string {
-    const digits = raw.replace(/\D/g, '');
-    if (digits.startsWith('254')) return `+${digits}`;
-    if (digits.startsWith('0')) return `+254${digits.slice(1)}`;
-    return `+${digits}`;
-  }
+  // ── Helpers ───────────────────────────────────────────────────────────────
 
   private isToday(date: Date): boolean {
     const now = new Date();
